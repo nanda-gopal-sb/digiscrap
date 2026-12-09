@@ -5,6 +5,12 @@
   let title = $state("Untitled");
   let body = $state("");
   let docState;
+  const roomId = new URLSearchParams(window.location.search).get("id");
+
+  if (!roomId) {
+    const id = crypto.randomUUID();
+    window.location.href = `${window.location.origin}?id=${id}`;
+  }
 
   function onBodyInput(e) {
     const nextBody = e.currentTarget.value;
@@ -23,8 +29,13 @@
 
     (async () => {
       try {
-        room = joinRoom({ appId: "greninja.lmaoo.greninja" }, "project-49");
-
+        room = joinRoom(
+          {
+            appId: "greninja.lmaoo.greninja",
+            ...(import.meta.env.DEV ? { identity: "none" } : {}),
+          },
+          roomId,
+        );
         room.onError((err) => console.error(err.code, err.message));
         room.onUserJoin(({ userId }) => console.log(userId, "joined"));
         room.onUserLeave(({ userId }) => console.log(userId, "left"));
@@ -35,7 +46,7 @@
         docState = room.makeState("doc", { title: "Untitled", body: "" });
 
         docState.onChange((next, { userId: writerId }) => {
-          if (writerId === userId) return; // skip echoing your own writes back into the field
+          if (writerId === userId) return;
           if (next.title !== undefined) title = next.title;
           if (next.body !== undefined) body = next.body;
         });
@@ -56,3 +67,5 @@
   oninput={onBodyInput}
   rows="10"
   placeholder="Start typing..."></textarea>
+
+<button onclick={() => {}}> Save </button>
