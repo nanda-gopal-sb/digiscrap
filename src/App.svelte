@@ -2,15 +2,21 @@
   import { joinRoom } from "trystero";
   import { onMount } from "svelte";
   import ImagePicker from "./lib/ImagePicker.svelte";
+  import { compressImageFile } from "./lib/imageCompress.js";
 
   let pickedId = $state(null);
   let pickedItem = $state(null);
   let canvasItems = $state([]);
   let canvasTexts = $state([]);
   let draftText = $state("");
+  let uploadX = $state(40);
+  let uploadY = $state(40);
+  let uploadSize = $state(80);
+  let uploading = $state(false);
 
   let canvasEl;
   let docState;
+  let sendItemAction;
   let dragState = null; // { kind: "item" | "text", uid, offsetX, offsetY, width, height }
   const imgCache = new Map();
 
@@ -102,6 +108,57 @@
     });
   }
 
+  function upsertCanvasItem(newItem, { broadcast = false } = {}) {
+    const exists = canvasItems.some((i) => i.uid === newItem.uid);
+    canvasItems = exists
+      ? canvasItems.map((i) => (i.uid === newItem.uid ? newItem : i))
+      : [...canvasItems, newItem];
+
+    redrawCanvas();
+
+    if (broadcast && sendItemAction) {
+      sendItemAction(newItem).catch((err) =>
+        console.warn("Failed to send item over P2P:", err),
+      );
+    }
+
+    const snapshot = canvasItems;
+    syncDoc((prev) => {
+      const prevItems = prev.items ?? [];
+      const hasPrev = prevItems.some((i) => i.uid === newItem.uid);
+      return {
+        ...prev,
+        items: hasPrev
+          ? prevItems.map((i) => (i.uid === newItem.uid ? newItem : i))
+          : [...prevItems, newItem],
+      };
+    });
+  }
+
+  async function handleImageUpload(e) {
+    const file = e.currentTarget.files?.[0];
+    if (!file || !canvasEl) return;
+
+    uploading = true;
+    try {
+      const { dataUrl } = await compressImageFile(file, 600, 0.78);
+      const clamped = clampPosition(uploadX, uploadY, uploadSize, uploadSize);
+
+      const uploadedItem = {
+        uid: crypto.randomUUID(),
+        src: dataUrl,
+        x: clamped.x,
+        y: clamped.y,
+        size: uploadSize,
+      };
+
+      upsertCanvasItem(uploadedItem, { broadcast: true });
+    } finally {
+      uploading = false;
+      e.currentTarget.value = "";
+    }
+  }
+
   function getCanvasCoords(e) {
     const rect = canvasEl.getBoundingClientRect();
     const scaleX = canvasEl.width / rect.width;
@@ -113,7 +170,6 @@
   }
 
   function findTopHit(px, py) {
-    // Check images from top (end of array) to bottom first
     for (let i = canvasItems.length - 1; i >= 0; i--) {
       const item = canvasItems[i];
       if (
@@ -133,7 +189,6 @@
       }
     }
 
-    // Then check text entries from top to bottom
     const ctx = canvasEl.getContext("2d");
     ctx.save();
     ctx.font = "16px sans-serif";
@@ -202,9 +257,16 @@
     }
 
     const kind = dragState.kind;
+    const uid = dragState.uid;
     dragState = null;
 
     if (kind === "item") {
+      const movedItem = canvasItems.find((i) => i.uid === uid);
+      if (movedItem && sendItemAction) {
+        sendItemAction(movedItem).catch((err) =>
+          console.warn("Failed to sync moved item:", err),
+        );
+      }
       const snapshot = canvasItems;
       syncDoc((prev) => ({ ...prev, items: snapshot }));
     } else {
@@ -262,16 +324,12 @@
       size,
     };
 
-    canvasItems = [...canvasItems, nextItem];
-    redrawCanvas();
-    syncDoc((prev) => ({
-      ...prev,
-      items: [...(prev.items ?? []), nextItem],
-    }));
+    upsertCanvasItem(nextItem, { broadcast: true });
   }
 
   onMount(() => {
     let room;
+    let unsubItemMessage;
 
     (async () => {
       try {
@@ -283,8 +341,26 @@
           roomId,
         );
         room.onError((err) => console.error(err.code, err.message));
-        room.onUserJoin(({ userId }) => console.log(userId, "joined"));
+        room.onUserJoin(({ userId }) => {
+          console.log(userId, "joined");
+          for (const item of canvasItems) {
+            sendItemAction?.(item, userId)?.catch?.(() => {});
+          }
+        });
         room.onUserLeave(({ userId }) => console.log(userId, "left"));
+
+        const canvasItemAction = room.makeAction("canvasItem");
+        sendItemAction = (item, targetUserId) => {
+          if (targetUserId) {
+            return canvasItemAction.send(item, { target: targetUserId });
+          }
+          return canvasItemAction.send(item);
+        };
+
+        unsubItemMessage = canvasItemAction.onMessage((incomingItem) => {
+          if (!incomingItem?.uid || !incomingItem?.src) return;
+          upsertCanvasItem(incomingItem, { broadcast: false });
+        });
 
         const { userId, peerId } = await room.getSelf();
         console.log(`user ${userId} on tab ${peerId}`);
@@ -295,7 +371,7 @@
         });
 
         docState.onChange((next) => {
-          if (dragState) return; // avoid snapping back mid-drag
+          if (dragState) return;
           if (Array.isArray(next?.items)) {
             canvasItems = next.items;
           }
@@ -310,6 +386,7 @@
     })();
 
     return () => {
+      unsubItemMessage?.();
       room?.leave();
     };
   });
@@ -321,6 +398,25 @@
     pickedItem = item;
   }}
 />
+
+<div class="upload-bar">
+  <label>
+    Upload image:
+    <input type="file" accept="image/*" onchange={handleImageUpload} disabled={uploading} />
+  </label>
+  <label>
+    X: <input type="number" bind:value={uploadX} min="0" max="520" style="width: 64px" />
+  </label>
+  <label>
+    Y: <input type="number" bind:value={uploadY} min="0" max="320" style="width: 64px" />
+  </label>
+  <label>
+    Size: <input type="number" bind:value={uploadSize} min="24" max="240" style="width: 64px" />
+  </label>
+  {#if uploading}
+    <span>Compressing...</span>
+  {/if}
+</div>
 
 <form class="text-bar" onsubmit={addTextToCanvas}>
   <input
@@ -344,8 +440,11 @@
 ></canvas>
 
 <style>
+  .upload-bar,
   .text-bar {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 0.5rem;
     margin-top: 0.75rem;
   }
